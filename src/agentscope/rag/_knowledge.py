@@ -131,6 +131,13 @@ class KnowledgeBase:
         # the extra round-trip.
         self._collection_ready = False
         self._collection_lock = asyncio.Lock()
+        # One lock per document id, serializing insert/delete on the
+        # same document. The locks are intentionally kept for the
+        # lifetime of the knowledge base: removing one after use could
+        # hand a later writer a fresh lock while an earlier writer
+        # still holds the old one.
+        self._document_locks: dict[str, asyncio.Lock] = {}
+        self._document_locks_guard = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Read-only accessors
@@ -189,6 +196,21 @@ class KnowledgeBase:
                     dimensions=self._embedding_model.dimensions,
                 )
             self._collection_ready = True
+
+    async def _document_lock(self, document_id: str) -> asyncio.Lock:
+        """Return the lock serializing writes to one document.
+
+        Insert and delete on the same ``document_id`` must be
+        linearised: without it, two concurrent inserts can interleave
+        at the embedding boundary and produce a document assembled
+        from both versions, and a delete issued mid-insert can be
+        undone when the insert's chunks land afterwards.
+        """
+        async with self._document_locks_guard:
+            return self._document_locks.setdefault(
+                document_id,
+                asyncio.Lock(),
+            )
 
     # ------------------------------------------------------------------
     # Search
@@ -334,6 +356,13 @@ class KnowledgeBase:
         Metadata is merged into per-insertion copies; the caller's
         chunks are left unchanged.
 
+        Inserting a ``document_id`` that already exists replaces its
+        chunks: the previous vectors are dropped first, so a shorter
+        new version leaves no stale tail behind. Concurrent inserts
+        and deletes of the same ``document_id`` are serialised, so
+        the last writer wins as a whole instead of the two versions
+        being interleaved.
+
         Args:
             chunks (`list[Chunk]`):
                 The pre-chunked document content (already produced by
@@ -361,6 +390,24 @@ class KnowledgeBase:
             return document_id or _generate_id()
         document_id = document_id or _generate_id()
 
+        # Serialize writes to the same document: the embedding call
+        # below awaits, so without this lock a concurrent insert or
+        # delete could interleave and mix or resurrect chunks.
+        async with await self._document_lock(document_id):
+            await self._insert_document_locked(
+                chunks,
+                document_id,
+                document_metadata,
+            )
+        return document_id
+
+    async def _insert_document_locked(
+        self,
+        chunks: list[Chunk],
+        document_id: str,
+        document_metadata: dict | None,
+    ) -> None:
+        """Embed and store chunks; caller holds the document lock."""
         await self.ensure_collection()
 
         # Precedence: metadata_filter wins (security boundary), then
@@ -396,8 +443,29 @@ class KnowledgeBase:
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
+        # Replace, don't merge: records are keyed by
+        # (document_id, chunk_index), so re-inserting a shorter
+        # version would otherwise leave the old tail behind. Drop
+        # the previous vectors first — the same trade-off the
+        # indexing worker already accepts for re-index retries
+        # (see _index_worker.py): between the delete and the insert
+        # the document is unsearchable, and a failed insert after
+        # this point loses the old version instead of leaving a
+        # half-overwritten one.
+        if self._metadata_filter:
+            await self._vector_store.delete(
+                self._collection,
+                document_id,
+                metadata_filter=self._metadata_filter,
+            )
+        else:
+            # Preserve compatibility with custom stores using the
+            # original delete signature when no scoping is required.
+            await self._vector_store.delete(
+                self._collection,
+                document_id,
+            )
         await self._vector_store.insert(self._collection, records)
-        return document_id
 
     async def delete_document(self, document_id: str) -> None:
         """Remove every record for one source document within this scope.
@@ -410,20 +478,24 @@ class KnowledgeBase:
             document_id (`str`):
                 The source document id whose records should be removed.
         """
-        await self.ensure_collection()
-        if self._metadata_filter:
-            await self._vector_store.delete(
-                self._collection,
-                document_id,
-                metadata_filter=self._metadata_filter,
-            )
-        else:
-            # Preserve compatibility with custom stores using the original
-            # delete signature when no scoping is required.
-            await self._vector_store.delete(
-                self._collection,
-                document_id,
-            )
+        # Serialize with concurrent inserts of the same document so a
+        # delete issued mid-insert cannot be undone by chunks landing
+        # afterwards.
+        async with await self._document_lock(document_id):
+            await self.ensure_collection()
+            if self._metadata_filter:
+                await self._vector_store.delete(
+                    self._collection,
+                    document_id,
+                    metadata_filter=self._metadata_filter,
+                )
+            else:
+                # Preserve compatibility with custom stores using the
+                # original delete signature when no scoping is required.
+                await self._vector_store.delete(
+                    self._collection,
+                    document_id,
+                )
 
     async def list_documents(self) -> list["DocumentSummary"]:
         """List all distinct source documents in this knowledge base.
